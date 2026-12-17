@@ -1,11 +1,16 @@
+
 #!/usr/bin/env python3
+"""
+Clean Code - Simple Unicode Cleaner
+
+Removes selected invisible Unicode characters from UTF-8
+text files while preserving BOMs, line endings and permissions.
+"""
 
 import os
-import sys
 import stat
 import argparse
 import tempfile
-import unicodedata
 
 from pathlib import Path
 
@@ -15,10 +20,11 @@ from pathlib import Path
 # ============================================================
 
 DANGEROUS_CHARS = {
-    # Zero-width and invisible characters
+    # Zero-width characters
     "\u200b",  # Zero Width Space
+    "\u200c",  # Zero Width Non-Joiner
+    "\u200d",  # Zero Width Joiner
     "\u2060",  # Word Joiner
-    "\u034f",  # Combining Grapheme Joiner
 
     # Bidirectional formatting controls
     "\u202a",  # Left-to-Right Embedding
@@ -31,12 +37,10 @@ DANGEROUS_CHARS = {
     "\u2068",  # First Strong Isolate
     "\u2069",  # Pop Directional Isolate
 
-    # Additional formatting controls
-    "\u00ad",  # Soft Hyphen
-    "\u061c",  # Arabic Letter Mark
+    "\ufeff",  # BOM / Zero Width No-Break Space
 }
 
-# Never traverse these directories.
+# Directories that must never be traversed.
 EXCLUDED_DIRS = {
     ".git",
     ".svn",
@@ -48,7 +52,7 @@ EXCLUDED_DIRS = {
     "venv",
 }
 
-# Never modify these file extensions.
+# Common binary and non-text extensions.
 EXCLUDED_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp",
     ".ico", ".pdf", ".zip", ".gz", ".tar",
@@ -58,48 +62,7 @@ EXCLUDED_EXTENSIONS = {
     ".docx", ".xlsx", ".pptx",
 }
 
-# Maximum file size: 10 MB.
 MAX_FILE_SIZE = 10 * 1024 * 1024
-
-
-# ============================================================
-# DETECTION
-# ============================================================
-
-def inspect_content(content):
-    """
-    Detect suspicious Unicode characters.
-
-    Returns a list containing:
-    character, Unicode code point, name, line and column.
-    """
-
-    findings = []
-
-    line = 1
-    column = 1
-
-    for char in content:
-
-        if char in DANGEROUS_CHARS:
-
-            findings.append({
-                "char": char,
-                "code": f"U+{ord(char):04X}",
-                "name": unicodedata.name(
-                    char, "UNKNOWN CHARACTER"
-                ),
-                "line": line,
-                "column": column,
-            })
-
-        if char == "\n":
-            line += 1
-            column = 1
-        else:
-            column += 1
-
-    return findings
 
 
 # ============================================================
@@ -107,191 +70,176 @@ def inspect_content(content):
 # ============================================================
 
 def read_file(filepath):
+    """
+    Read UTF-8 without newline conversion.
+
+    A leading UTF-8 BOM is separated and preserved.
+    Returns (content, has_bom).
+    """
 
     try:
+        if filepath.is_symlink():
+            print(f"[SKIP] Symbolic link: {filepath}")
+            return None, None
+
         info = filepath.stat()
+
+        if not stat.S_ISREG(info.st_mode):
+            print(f"[SKIP] Not a regular file: {filepath}")
+            return None, None
 
         if info.st_size > MAX_FILE_SIZE:
             print(f"[SKIP] File too large: {filepath}")
             return None, None
 
-        with open(filepath, "rb") as file:
-            raw = file.read()
+        raw = filepath.read_bytes()
 
         if b"\0" in raw:
             print(f"[SKIP] Binary file: {filepath}")
             return None, None
 
-        # Preserve a UTF-8 BOM if present.
         has_bom = raw.startswith(b"\xef\xbb\xbf")
 
-        content = raw.decode("utf-8-sig" if has_bom else "utf-8")
+        # Remove only the leading BOM while decoding.
+        if has_bom:
+            raw = raw[3:]
+
+        # bytes.decode() preserves original newline characters.
+        content = raw.decode("utf-8")
 
         return content, has_bom
 
     except (OSError, UnicodeDecodeError) as error:
-        print(f"[SKIP] {filepath}: {error}")
+        print(f"[SKIP] Cannot read {filepath}: {error}")
         return None, None
-
-
-# ============================================================
-# REPORTING
-# ============================================================
-
-def report_findings(filepath, findings):
-
-    if not findings:
-        print(f"[OK] {filepath}")
-        return
-
-    print(f"\n[WARNING] {filepath}")
-
-    for finding in findings:
-
-        print(
-            f"  Line {finding['line']}, "
-            f"Column {finding['column']}: "
-            f"{finding['code']} "
-            f"{finding['name']}"
-        )
-
-    print(f"  Total suspicious characters: {len(findings)}")
 
 
 # ============================================================
 # SANITIZATION
 # ============================================================
 
-def sanitize_file(filepath, content, findings, dry_run=False):
-
-    if not findings:
-        return
+def sanitize_file(filepath, content, has_bom, dry_run=False):
 
     cleaned = "".join(
         char for char in content
         if char not in DANGEROUS_CHARS
     )
 
+    removed = len(content) - len(cleaned)
+
+    if removed == 0:
+        print(f"[OK] No suspicious characters: {filepath}")
+        return
+
     if dry_run:
         print(
-            f"[DRY RUN] Would remove "
-            f"{len(findings)} characters: {filepath}"
+            f"[DRY RUN] Would remove {removed} characters: "
+            f"{filepath}"
         )
         return
 
     temp_path = None
 
     try:
-
         original_stat = filepath.stat()
 
         fd, temp_path = tempfile.mkstemp(
-            prefix=".unicode_clean_",
+            prefix=".clean_code_",
             dir=filepath.parent
         )
 
         with os.fdopen(fd, "wb") as file:
 
-            # UTF-8 output without introducing a BOM.
+            # Restore the original UTF-8 BOM if present.
+            if has_bom:
+                file.write(b"\xef\xbb\xbf")
+
+            # Preserve all original newline characters.
             file.write(cleaned.encode("utf-8"))
 
             file.flush()
             os.fsync(file.fileno())
 
-        os.chmod(temp_path, stat.S_IMODE(original_stat.st_mode))
+        # Preserve original permission bits.
+        os.chmod(
+            temp_path,
+            stat.S_IMODE(original_stat.st_mode)
+        )
 
-        # Replace the original only after successful writing.
+        # Avoid replacing a target that became a symlink.
+        if filepath.is_symlink():
+            raise OSError("Target became a symbolic link")
+
+        # Replace only after successful writing.
         os.replace(temp_path, filepath)
         temp_path = None
 
         print(
-            f"[CLEANED] Removed {len(findings)} characters: "
+            f"[CLEANED] Removed {removed} characters: "
             f"{filepath}"
         )
 
     except OSError as error:
-        print(f"[ERROR] Could not sanitize {filepath}: {error}")
+        print(f"[ERROR] Cannot clean {filepath}: {error}")
 
     finally:
-
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
 
 
 # ============================================================
-# PROCESSING
+# FILE PROCESSING
 # ============================================================
 
-def process_file(filepath, mode, dry_run=False):
+def process_file(filepath, dry_run=False):
 
     filepath = Path(filepath)
 
     if filepath.is_symlink():
         print(f"[SKIP] Symbolic link: {filepath}")
-        return 0
+        return
 
     if filepath.suffix.lower() in EXCLUDED_EXTENSIONS:
-        print(f"[SKIP] Excluded extension: {filepath}")
-        return 0
+        print(f"[SKIP] Excluded file type: {filepath}")
+        return
 
     content, has_bom = read_file(filepath)
 
     if content is None:
-        return 0
+        return
 
-    findings = inspect_content(content)
-
-    if not findings:
-        if mode == "SCAN":
-            print(f"[OK] {filepath}")
-        return 0
-
-    report_findings(filepath, findings)
-
-    if mode == "SANITIZE":
-
-        sanitize_file(
-            filepath,
-            content,
-            findings,
-            dry_run
-        )
-
-    # STRICT and SCAN never modify files.
-    return len(findings)
+    sanitize_file(
+        filepath,
+        content,
+        has_bom,
+        dry_run
+    )
 
 
 # ============================================================
 # DIRECTORY SCANNING
 # ============================================================
 
-def scan_directory(directory, mode, dry_run=False):
+def scan_directory(directory, dry_run=False):
 
-    total_files = 0
-    total_findings = 0
+    for root, dirs, files in os.walk(
+        directory,
+        topdown=True,
+        followlinks=False
+    ):
 
-    for root, dirs, files in os.walk(directory):
-
-        # Prevent traversal into protected directories.
+        # Exclude protected directories and symlink directories.
         dirs[:] = [
-            d for d in dirs
-            if d not in EXCLUDED_DIRS
-            and not (Path(root) / d).is_symlink()
+            name for name in dirs
+            if name not in EXCLUDED_DIRS
+            and not (Path(root) / name).is_symlink()
         ]
 
         for filename in files:
 
             filepath = Path(root) / filename
 
-            total_files += 1
-
-            total_findings += process_file(
-                filepath,
-                mode,
-                dry_run
-            )
-
-    return total_files, total_findings
+            process_file(filepath, dry_run)
 
 
 # ============================================================
@@ -301,91 +249,63 @@ def scan_directory(directory, mode, dry_run=False):
 def main():
 
     parser = argparse.ArgumentParser(
-        description="AI Unicode Security Scanner"
+        description=(
+            "Clean selected invisible Unicode characters "
+            "from UTF-8 files."
+        )
     )
 
     parser.add_argument(
         "path",
-        help="File or directory to inspect"
-    )
-
-    parser.add_argument(
-        "--mode",
-        choices=["SCAN", "SANITIZE", "STRICT"],
-        default="SCAN",
-        help="Operation mode (default: SCAN)"
+        help="File or directory to clean"
     )
 
     parser.add_argument(
         "-d", "--directory",
         action="store_true",
-        help="Recursively scan a directory"
+        help="Recursively process a directory"
     )
 
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview sanitization without modifying files"
+        help="Preview changes without modifying files"
     )
 
     args = parser.parse_args()
 
-    if args.dry_run and args.mode != "SANITIZE":
-        parser.error("--dry-run requires --mode SANITIZE")
-
     target = Path(args.path)
 
     print("\n================================")
-    print("     AI UNICODE SECURITY")
+    print("       CLEAN CODE")
     print("================================")
-    print(f"Mode: {args.mode}")
     print(f"Target: {target}")
+    print(f"Dry run: {args.dry_run}")
     print("================================\n")
+
+    if target.is_symlink():
+        print("[ERROR] Symbolic links are not supported.")
+        return 2
 
     if args.directory:
 
-        if not target.is_dir() or target.is_symlink():
-            print("[ERROR] Invalid directory")
+        if not target.is_dir():
+            print("[ERROR] Invalid directory.")
             return 2
 
-        files, findings = scan_directory(
-            target,
-            args.mode,
-            args.dry_run
-        )
+        scan_directory(target, args.dry_run)
 
     else:
 
-        if not target.is_file() or target.is_symlink():
-            print("[ERROR] Invalid file")
+        if not target.is_file():
+            print("[ERROR] Invalid file.")
             return 2
 
-        files = 1
+        process_file(target, args.dry_run)
 
-        findings = process_file(
-            target,
-            args.mode,
-            args.dry_run
-        )
-
-    print("\n================================")
-    print("             SUMMARY")
-    print("================================")
-    print(f"Files processed: {files}")
-    print(f"Suspicious characters: {findings}")
-    print("================================")
-
-    if args.mode == "STRICT" and findings:
-        print("[BLOCKED] Suspicious Unicode detected.")
-        return 1
-
-    if findings:
-        print("[WARNING] Suspicious Unicode detected.")
-    else:
-        print("[SAFE] No configured suspicious Unicode found.")
-
+    print("\n[COMPLETE] Processing finished.")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
